@@ -9,7 +9,7 @@
  * toolchain and no NDK — which matters, because the .so/.a here are prebuilt
  * and committed, and nothing in CI rebuilds them.
  *
- * All four shipped artifacts are scanned and required to agree. That assertion
+ * All shipped artifacts are scanned and required to agree. That assertion
  * is the whole safety net: it fails the build the moment someone rebuilds one
  * platform and forgets the other.
  */
@@ -23,6 +23,8 @@ const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
 const ARTIFACTS = [
   'android/src/main/jniLibs/arm64-v8a/libxray.so',
   'android/src/main/jniLibs/armeabi-v7a/libxray.so',
+  'android/src/main/jniLibs/x86_64/libxray.so',
+  'android/src/main/jniLibs/x86/libxray.so',
   'ios/Xray.xcframework/ios-arm64/libxray.a',
   'ios/Xray.xcframework/ios-arm64-simulator/libxray.a',
 ]
@@ -30,6 +32,7 @@ const ARTIFACTS = [
 const MODULES = {
   xray: 'github.com/xtls/xray-core',
   olcrtc: 'github.com/openlibrecommunity/olcrtc',
+  ktalk: 'github.com/myorg/nitro-xray-bridge/ktalkcore',
 } as const
 
 const OUT = join(ROOT, 'src/generated/core-versions.ts')
@@ -38,7 +41,7 @@ const OUT = join(ROOT, 'src/generated/core-versions.ts')
  * Finds `dep\t<module>\t<version>` in the Go build-info table.
  *
  * Scans the Buffer directly rather than stringifying it — these artifacts are
- * 46-66 MB each and `toString()` on all four would allocate ~450 MB of string
+ * 46-66 MB each and `toString()` on all six would allocate ~450 MB of string
  * on every build.
  */
 function findDepVersion(buf: Buffer, module: string): string | null {
@@ -114,6 +117,8 @@ export interface CoreVersions {
   olcrtcModule: string
   /** Commit date behind the olcrtc pseudo-version, ISO \`YYYY-MM-DD\`. */
   olcrtcDate: string
+  /** Separate OLC2 core used by the ktalk carrier. */
+  ktalk: string
 }
 
 export const CORE_VERSIONS: CoreVersions = {
@@ -122,12 +127,13 @@ export const CORE_VERSIONS: CoreVersions = {
   olcrtc: ${JSON.stringify(olcrtc)},
   olcrtcModule: ${JSON.stringify(olcrtcModule)},
   olcrtcDate: ${JSON.stringify(olcrtcDate)},
+  ktalk: ${JSON.stringify(resolved.ktalk)},
 }
 `
 
 mkdirSync(dirname(OUT), { recursive: true })
 writeFileSync(OUT, body)
 console.log(
-  `gen-core-versions: xray ${xray} (${xrayModule}), olcrtc ${olcrtc} (${olcrtcDate}) — ` +
+  `gen-core-versions: xray ${xray} (${xrayModule}), olcrtc ${olcrtc} (${olcrtcDate}); ktalk ${resolved.ktalk} — ` +
     `${ARTIFACTS.length} artifacts agree`
 )

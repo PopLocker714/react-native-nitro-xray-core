@@ -18,6 +18,8 @@ export interface CoreVersions {
   olcrtcModule: string
   /** Commit date behind the olcrtc pseudo-version, ISO `YYYY-MM-DD`. */
   olcrtcDate: string
+  /** Separate OLC2 core used by the ktalk carrier. */
+  ktalk: string
 }
 
 export const CORE_VERSIONS: CoreVersions = {
@@ -26,4 +28,5 @@ export const CORE_VERSIONS: CoreVersions = {
   olcrtc: "1255cf8",
   olcrtcModule: "v0.0.0-20260704192300-1255cf8248ee",
   olcrtcDate: "2026-07-04",
+  ktalk: "v0.17.0",
 }

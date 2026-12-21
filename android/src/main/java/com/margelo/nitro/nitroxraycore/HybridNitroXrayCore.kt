@@ -275,7 +275,8 @@ class HybridNitroXrayCore: HybridNitroXrayCoreSpec() {
             // StartOlcrtc blocks until the SOCKS listener is ready (WaitReady),
             // so run it off the calling thread.
             val result = withContext(Dispatchers.IO) {
-                XrayEngine.startBypass(configJson)
+                val underlay = NitroModules.applicationContext?.let { com.nitroxraycore.currentUnderlay(it) }
+                XrayEngine.startBypass(configJson, underlay)
             }
             if (result != 0) {
                 // "CODE|message" — the JS client parses the prefix into a typed

@@ -10,6 +10,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 MODULE_ROOT="$SCRIPT_DIR/.."
 OUTPUT_XCFRAMEWORK="$MODULE_ROOT/ios/Xray.xcframework"
 BUILD_TMP="$SCRIPT_DIR/.build_ios_tmp"
+python3 "$SCRIPT_DIR/prepare-ktalk.py"
 
 echo "============================================================"
 echo " Building Xray.xcframework for iOS"

@@ -35,7 +35,9 @@ jobs:
           bun test
       - name: Collector race tests
         working-directory: go-core
-        run: go test -race -tags diagnosticstest ./libxray
+        run: |
+          python3 prepare-ktalk.py
+          go test -race -tags diagnosticstest ./libxray
       - name: System replay policy tests
         run: |
           curl --fail --location --retry 2 -o "$RUNNER_TEMP/kotlin.zip" https://github.com/JetBrains/kotlin/releases/download/v2.1.20/kotlin-compiler-2.1.20.zip
@@ -89,6 +91,7 @@ jobs:
           CGO_ENABLED: '1'
           GOMAXPROCS: '2'
         run: |
+          python3 prepare-ktalk.py
           export CC="$ANDROID_HOME/ndk/29.0.14206865/toolchains/llvm/prebuilt/linux-x86_64/bin/$COMPILER-clang"
           if [ "$GOARCH" = arm ]; then export GOARM=7; fi
           mkdir -p "../android/src/main/jniLibs/$ABI" "../android/src/main/cpp/xray/$ABI"

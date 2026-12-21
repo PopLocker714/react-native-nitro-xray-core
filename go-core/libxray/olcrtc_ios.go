@@ -28,26 +28,6 @@ import (
 	"github.com/openlibrecommunity/olcrtc/mobile"
 )
 
-// iosOlcrtcConfig mirrors the Android olcrtcConfig (SOCKS-only olcrtc client).
-type iosOlcrtcConfig struct {
-	Carrier        string `json:"carrier"`
-	RoomID         string `json:"roomId"`
-	ClientID       string `json:"clientId"`
-	KeyHex         string `json:"keyHex"`
-	SocksPort      int    `json:"socksPort"`
-	SocksUser      string `json:"socksUser"`
-	SocksPass      string `json:"socksPass"`
-	SocksHost      string `json:"socksHost"`
-	DNSServer      string `json:"dnsServer"`
-	Transport      string `json:"transport"`
-	ReadyTimeoutMs int    `json:"readyTimeoutMs"`
-	Vp8Fps         int    `json:"vp8Fps"`
-	Vp8BatchSize   int    `json:"vp8BatchSize"`
-	Debug          bool   `json:"debug"`
-	// Retries for the flaky carrier TURN/ICE handshake. Default 3.
-	Retries int `json:"retries"`
-}
-
 const iosDefaultOlcrtcSocksPort = 10808
 
 var iosOlcrtcSocksPort int
@@ -59,7 +39,7 @@ var iosOlcrtcSocksPort int
 //export StartOlcrtc
 func StartOlcrtc(configStr *C.char) C.int {
 	attemptID := diagnosticCurrentAttempt()
-	var cfg iosOlcrtcConfig
+	var cfg olcrtcConfig
 	if err := json.Unmarshal([]byte(C.GoString(configStr)), &cfg); err != nil {
 		diagnosticRecordAttempt("olcrtc", "go", "parse_failed", attemptID)
 		return -1
@@ -69,6 +49,18 @@ func StartOlcrtc(configStr *C.char) C.int {
 	}
 	if cfg.ReadyTimeoutMs <= 0 {
 		cfg.ReadyTimeoutMs = 15000
+	}
+
+	stopKtalk()
+	if cfg.Carrier == "ktalk" {
+		if mobile.IsRunning() {
+			mobile.Stop()
+		}
+		result := startKtalk(cfg, attemptID)
+		if result == 0 {
+			debug.FreeOSMemory()
+		}
+		return C.int(result)
 	}
 
 	if mobile.IsRunning() {
@@ -141,6 +133,7 @@ func StartOlcrtc(configStr *C.char) C.int {
 func StopOlcrtc() C.int {
 	attemptID := diagnosticCurrentAttempt()
 	diagnosticRecordAttempt("olcrtc", "go", "stopped", attemptID)
+	stopKtalk()
 	mobile.Stop()
 	iosOlcrtcSocksPort = 0
 	return 0
@@ -148,6 +141,9 @@ func StopOlcrtc() C.int {
 
 //export GetOlcrtcSocksPort
 func GetOlcrtcSocksPort() C.int {
+	if port := ktalkSocksPort(); port != 0 {
+		return C.int(port)
+	}
 	if !mobile.IsRunning() {
 		return 0
 	}
@@ -156,7 +152,7 @@ func GetOlcrtcSocksPort() C.int {
 
 //export IsOlcrtcRunning
 func IsOlcrtcRunning() C.int {
-	if mobile.IsRunning() {
+	if mobile.IsRunning() || isKtalkRunning() {
 		return 1
 	}
 	return 0

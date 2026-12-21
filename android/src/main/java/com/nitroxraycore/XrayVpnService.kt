@@ -8,6 +8,8 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.net.VpnService
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.util.Log
 import androidx.core.app.ServiceCompat
@@ -44,6 +46,9 @@ class XrayVpnService : VpnService() {
     // newer command and must not touch the engine.
     @Volatile
     private var commandSeq = 0
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    @Volatile private var ktalkHandover: KtalkHandover? = null
 
     /**
      * Set the instant `onDestroy` begins. A START worker that is mid-flight
@@ -180,6 +185,7 @@ class XrayVpnService : VpnService() {
         val action = if (systemRequest) ACTION_START_LAST else intent?.action ?: ACTION_START
         Log.d(TAG, "onStartCommand action=$action startId=$startId")
 
+        stopKtalkHandover()
         if (action == ACTION_STOP) {
             QuickConnectStore.suppressSystemReplay(this, true)
             XrayEngine.recordDiagnosticCode(0)
@@ -354,7 +360,7 @@ class XrayVpnService : VpnService() {
                 val storedOlcrtc = QuickConnectStore.olcrtcConfig(this)
                 if (storedOlcrtc != null) {
                     Log.i(TAG, "Quick connect: starting bypass before the engine")
-                    val bypassResult = XrayEngine.startBypass(storedOlcrtc)
+                    val bypassResult = XrayEngine.startBypass(storedOlcrtc, currentUnderlay(this))
                     if (bypassResult != 0) {
                         handleStartFailure(
                             "Bypass failed to start with code: $bypassResult",
@@ -395,9 +401,54 @@ class XrayVpnService : VpnService() {
             updateNotification(NotificationConfigStore.applyConnection(this, NotificationConfigStore.text(this)))
             XrayStateBus.emit("connected")
             XrayStateBus.resolveStart(startToken, true, null)
+            if (NotificationConfigStore.connectionMode(this) == "olcrtc-only") {
+                XrayEngine.ktalkSession?.let { watchKtalkNetwork(it, mySeq, startId) }
+            }
         } catch (e: Exception) {
             Log.e(TAG, "Failed to start VPN", e)
             handleStartFailure(e.message ?: "Failed to start VPN", startToken, startId)
+        }
+    }
+
+    private fun stopKtalkHandover() {
+        ktalkHandover?.close()
+        ktalkHandover = null
+    }
+
+    private fun watchKtalkNetwork(session: XrayEngine.KtalkSession, seq: Int, startId: Int) {
+        val active = {
+            !destroyed && !tunnelRevoked && commandSeq == seq && XrayEngine.ktalkSession === session
+        }
+        mainHandler.post {
+            if (!active()) return@post
+            ktalkHandover = KtalkHandover(
+                this,
+                session.underlay,
+                restart = { underlay, currentNetwork ->
+                    val current = { active() && currentNetwork() }
+                    XrayEngine.restartKtalk(session, underlay, current)
+                },
+                onRestarting = {
+                    if (active()) {
+                        Log.i(TAG, "Restarting KTalk after a network change")
+                        XrayStateBus.emit("reconnecting", "ktalk-network-handover")
+                    }
+                },
+                onRecovered = {
+                    if (active()) XrayStateBus.emit("connected")
+                },
+                onExhausted = { currentNetwork ->
+                    Thread {
+                        synchronized(engineLock) {
+                            if (!active() || !currentNetwork()) return@synchronized
+                            stopKtalkHandover()
+                            stopEngineBounded()
+                            if (!active()) return@synchronized
+                            handleStartFailure("KTalk could not reconnect after a network change", 0, startId)
+                        }
+                    }.start()
+                },
+            ).also { it.start() }
         }
     }
 
@@ -415,6 +466,7 @@ class XrayVpnService : VpnService() {
         // and reporting a healthy 'connected' over a tunnel that no longer exists.
         commandSeq++
         tunnelRevoked = true
+        stopKtalkHandover()
         Thread {
             synchronized(engineLock) {
                 teardown()
@@ -744,6 +796,7 @@ class XrayVpnService : VpnService() {
         // [destroyed] stops an in-flight START from installing a fresh tunnel
         // behind our back.
         destroyed = true
+        stopKtalkHandover()
         val hadTunnel = isRunning || tunnel.get() != null
         Thread {
             synchronized(engineLock) { teardown() }

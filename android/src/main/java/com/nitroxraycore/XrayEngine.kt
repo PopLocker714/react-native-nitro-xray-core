@@ -1,6 +1,7 @@
 package com.nitroxraycore
 
 import android.util.Log
+import org.json.JSONObject
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.locks.ReentrantLock
@@ -187,12 +188,65 @@ object XrayEngine {
 
     fun lastBypassConfig(): String? = lastBypassConfig
 
-    fun startBypass(configJson: String): Int = olcrtcLock.withLock {
+    internal class KtalkSession(val configJson: String, @Volatile var underlay: Int?)
+
+    @Volatile
+    internal var ktalkSession: KtalkSession? = null
+        private set
+    private val ktalkRestarts = AtomicInteger()
+    private val bypassStarts = AtomicInteger()
+
+    fun startBypass(configJson: String): Int = startBypass(configJson, null)
+
+    internal fun startBypass(configJson: String, underlay: Int?): Int {
+        bypassStarts.incrementAndGet()
+        return olcrtcLock.withLock {
+            ktalkSession = null
+            val result = startBypassLocked(configJson)
+            if (result == 0 && bypassRunning && JSONObject(configJson).optString("carrier") == "ktalk") {
+                ktalkSession = KtalkSession(configJson, underlay)
+            }
+            result
+        }
+    }
+
+    private fun startBypassLocked(configJson: String): Int {
         val result = startOlcrtc(configJson)
         bypassRunning = isOlcrtcRunning() != 0
         bypassPort = getOlcrtcSocksPort()
         if (result == 0 && bypassRunning) lastBypassConfig = configJson
-        result
+        return result
+    }
+
+    internal fun restartKtalk(session: KtalkSession, underlay: Int, isCurrent: () -> Boolean): Int? {
+        ktalkRestarts.incrementAndGet()
+        try {
+            if (!olcrtcLock.tryLock(LOCK_WAIT_MS, TimeUnit.MILLISECONDS)) return ERR_BUSY
+            try {
+                if (ktalkSession !== session || !isCurrent()) return null
+                val config = JSONObject(session.configJson)
+                val timeout = config.optInt("readyTimeoutMs").takeIf { it > 0 } ?: 15_000
+                config.put("readyTimeoutMs", timeout.coerceAtMost(25_000))
+                config.put("retries", 1)
+                if (ktalkSession !== session || !isCurrent()) return null
+                bypassRunning = false
+                bypassPort = 0
+                // StartOlcrtc replaces the previous session and reuses the configured SOCKS port.
+                val result = startOlcrtc(config.toString())
+                if (ktalkSession !== session || !isCurrent()) {
+                    stopOlcrtc()
+                    return null
+                }
+                bypassRunning = isOlcrtcRunning() != 0
+                bypassPort = getOlcrtcSocksPort()
+                if (result == 0) session.underlay = underlay
+                return result
+            } finally {
+                olcrtcLock.unlock()
+            }
+        } finally {
+            ktalkRestarts.decrementAndGet()
+        }
     }
 
     /**
@@ -206,11 +260,19 @@ object XrayEngine {
      * reader sees a stale "running" while a stop is underway.
      */
     fun stopBypass(): Int {
+        val start = bypassStarts.get()
+        ktalkSession = null
         if (!olcrtcLock.tryLock()) {
-            Log.i(TAG, "olcrtc stop already in flight — coalescing")
-            return 0
+            if (ktalkRestarts.get() == 0) {
+                Log.i(TAG, "olcrtc operation already in flight — coalescing stop")
+                return 0
+            }
+            // STOP cancels the handover above. Give its worker time to drain
+            // before the service releases the TUN, within the existing stop deadline.
+            if (!olcrtcLock.tryLock(3_500L, TimeUnit.MILLISECONDS)) return ERR_BUSY
         }
         try {
+            if (start != bypassStarts.get()) return 0
             bypassRunning = false
             bypassPort = 0
             val result = stopOlcrtc()

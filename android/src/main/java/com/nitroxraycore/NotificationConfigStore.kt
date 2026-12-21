@@ -1,6 +1,7 @@
 package com.nitroxraycore
 
 import android.content.Context
+import org.json.JSONObject
 
 /**
  * Persisted, caller-configurable text for the foreground VPN notification.
@@ -34,14 +35,21 @@ object NotificationConfigStore {
      * Возвращает null, когда подставлять нечего: тогда текст остаётся как есть.
      */
     fun connectionLabel(context: Context): String? {
+        val info = connectionInfo(context) ?: return null
+        val label = info.optString("label").takeIf { it.isNotBlank() }
+        val tag = info.optJSONObject("server")?.optString("tag")?.takeIf { it.isNotBlank() }
+        return label ?: tag
+    }
+
+    internal fun connectionMode(context: Context): String? =
+        connectionInfo(context)?.optString("mode")
+
+    private fun connectionInfo(context: Context): JSONObject? {
         val raw = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .getString("connection_info", null) ?: return null
         return try {
-            val obj = org.json.JSONObject(raw)
-            val label = obj.optString("label").takeIf { it.isNotBlank() }
-            val tag = obj.optJSONObject("server")?.optString("tag")?.takeIf { it.isNotBlank() }
-            label ?: tag
-        } catch (e: Throwable) {
+            JSONObject(raw)
+        } catch (e: org.json.JSONException) {
             null
         }
     }

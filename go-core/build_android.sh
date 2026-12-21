@@ -1,6 +1,10 @@
 #!/bin/bash
 
 # Android build script for Xray-core
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cd "$SCRIPT_DIR" || exit 1
+python3 prepare-ktalk.py || exit 1
+
 export ANDROID_NDK_HOME="/Users/jojo/Library/Android/sdk/ndk/29.0.14206865"
 export GOOS=android
 export CGO_ENABLED=1
@@ -17,8 +21,8 @@ mkdir -p "$INCLUDE_DIR"
 archs=(
     "arm64-v8a|arm64||aarch64-linux-android30"
     "armeabi-v7a|arm|7|armv7a-linux-androideabi30"
-    # "x86_64|amd64||x86_64-linux-android30"
-    # "x86|386||i686-linux-android30"
+    "x86_64|amd64||x86_64-linux-android24"
+    "x86|386||i686-linux-android24"
 )
 
 for arch_info in "${archs[@]}"; do
