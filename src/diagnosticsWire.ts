@@ -1,10 +1,11 @@
 const codes = ['attempt_started', 'stopped', 'cancelled', 'engine_started', 'parse_failed',
   'init_failed', 'start_failed', 'stop_failed', 'already_running', 'proxy_ready',
   'proxy_timeout', 'logger_started', 'logger_closing', 'no_config', 'system_replay_denied',
-  'proxy_retry_failed', 'proxy_retry_timeout', 'fatal', 'link_connected', 'reconnect', 'session_accepted'] as const
+  'proxy_retry_failed', 'proxy_retry_timeout', 'fatal', 'link_connected', 'reconnect', 'session_accepted',
+  'carrier_connecting', 'carrier_timeout', 'carrier_failed'] as const
 export interface DiagnosticEvent {
   seq: number; utc: string; elapsedMs: number; clockScope: string; attempt: number
-  source: 'app' | 'xray' | 'olcrtc'; producer: 'android_service' | 'ios_app' | 'ios_ne' | 'go'
+  source: 'app' | 'xray' | 'olcrtc' | 'crossloom'; producer: 'android_service' | 'ios_app' | 'ios_ne' | 'go'
   phase: 'lifecycle'; code: typeof codes[number]; severity: 'info' | 'warning' | 'error' | 'fatal'
 }
 export type DiagnosticSnapshot = { available: false } | {
@@ -27,7 +28,7 @@ function event(value: unknown): value is DiagnosticEvent {
     integer(value.seq) && integer(value.elapsedMs) && integer(value.attempt) &&
     typeof value.utc === 'string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?Z$/.test(value.utc) &&
     typeof value.clockScope === 'string' && /^go-\d{1,20}$/.test(value.clockScope) &&
-    oneOf(value.source, ['app','xray','olcrtc']) && oneOf(value.producer, ['android_service','ios_app','ios_ne','go']) &&
+    oneOf(value.source, ['app','xray','olcrtc','crossloom']) && oneOf(value.producer, ['android_service','ios_app','ios_ne','go']) &&
     value.phase === 'lifecycle' && oneOf(value.code, codes) && oneOf(value.severity, ['info','warning','error','fatal']) &&
     JSON.stringify(value).length <= 512
 }

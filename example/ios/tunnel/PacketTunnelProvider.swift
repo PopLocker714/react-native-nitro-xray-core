@@ -94,6 +94,8 @@ private enum TunnelDiagnostics {
 
 class PacketTunnelProvider: NEPacketTunnelProvider {
     private var appGroupID = kAppGroup
+    private let crossloomReadinessQueue = DispatchQueue(label: "nitro.crossloom.readiness")
+    private var crossloomReadinessTimer: DispatchSourceTimer?
 
     // olcrtc readiness for this session, queried by the app over
     // sendProviderMessage (App Group UserDefaults doesn't propagate NE→app
@@ -235,8 +237,47 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
                 completionHandler(err)
             } else {
                 logger.info("Xray started successfully")
+                if let data = finalConfig.data(using: .utf8),
+                   let config = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   config["crossloom"] != nil {
+                    self.observeCrossloomReadiness(
+                        keepTunnelOnFailure: providerConf?["crossloomKeepTunnelOnFailure"] as? Bool ?? false
+                    )
+                }
                 completionHandler(nil)
             }
+        }
+    }
+
+    private func observeCrossloomReadiness(keepTunnelOnFailure: Bool) {
+        crossloomReadinessQueue.sync {
+            crossloomReadinessTimer?.cancel()
+            let deadline = ProcessInfo.processInfo.systemUptime + 125
+            let timer = DispatchSource.makeTimerSource(queue: crossloomReadinessQueue)
+            timer.schedule(deadline: .now() + 1, repeating: 1)
+            timer.setEventHandler { [weak self] in
+                guard let self = self else { return }
+                let raw = "crossloom".withCString { QueryStats(UnsafeMutablePointer(mutating: $0)) }
+                guard let raw = raw else { return }
+                let data = Data(String(cString: raw).utf8)
+                FreeString(raw)
+                let stats = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+                let readiness = stats?["readiness"] as? String
+                if readiness == "ready" {
+                    self.crossloomReadinessTimer?.cancel()
+                    self.crossloomReadinessTimer = nil
+                } else if readiness == "failed" || ProcessInfo.processInfo.systemUptime >= deadline {
+                    self.crossloomReadinessTimer?.cancel()
+                    self.crossloomReadinessTimer = nil
+                    TunnelDiagnostics.checkpoint(group: self.appGroupID)
+                    if !keepTunnelOnFailure {
+                        self.cancelTunnelWithError(NSError(domain: "XrayTunnel", code: -6,
+                            userInfo: [NSLocalizedDescriptionKey: "Crossloom could not verify traffic"]))
+                    }
+                }
+            }
+            crossloomReadinessTimer = timer
+            timer.resume()
         }
     }
 
@@ -257,6 +298,10 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
     override func stopTunnel(with reason: NEProviderStopReason,
                              completionHandler: @escaping () -> Void) {
         logger.info("stopTunnel: reason=\(reason.rawValue)")
+        crossloomReadinessQueue.sync {
+            crossloomReadinessTimer?.cancel()
+            crossloomReadinessTimer = nil
+        }
         olcrtcStatus = ""
         StopOlcrtc()
         let result = StopXray()

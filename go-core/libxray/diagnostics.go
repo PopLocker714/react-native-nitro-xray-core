@@ -54,6 +54,7 @@ var diagnosticCodes = map[string]string{
 	"engine_started": "info", "parse_failed": "error", "init_failed": "error",
 	"start_failed": "error", "stop_failed": "error", "already_running": "warning",
 	"proxy_ready": "info", "proxy_timeout": "error", "logger_started": "info",
+	"carrier_connecting": "info", "carrier_timeout": "warning", "carrier_failed": "warning",
 	"logger_closing": "info", "no_config": "error", "system_replay_denied": "warning",
 	"fatal": "fatal", "proxy_retry_failed": "warning", "proxy_retry_timeout": "warning", "link_connected": "info", "reconnect": "warning", "session_accepted": "info",
 }

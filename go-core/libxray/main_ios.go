@@ -81,8 +81,14 @@ func StartXray(configStr *C.char, tunFd C.int) C.int {
 		diagnosticRecordAttempt("xray", "go", "init_failed", attemptID)
 		return -3
 	}
+	if err := installCrossloom(server, []byte(goConfig)); err != nil {
+		_ = server.Close()
+		diagnosticRecordAttempt("crossloom", "go", "init_failed", attemptID)
+		return -5
+	}
 
 	if err := server.Start(); err != nil {
+		_ = server.Close()
 		diagnosticRecordAttempt("xray", "go", "start_failed", attemptID)
 		return -4
 	}
@@ -133,7 +139,14 @@ func FreeString(s *C.char) {
 //
 //export QueryStats
 func QueryStats(outboundTag *C.char) *C.char {
-	up, down := queryOutboundTraffic(C.GoString(outboundTag))
+	tag := C.GoString(outboundTag)
+	if tag == crossloomTag {
+		up, down, readiness := crossloomStats()
+		if readiness != "" {
+			return C.CString(fmt.Sprintf(`{"uplink":%d,"downlink":%d,"readiness":%q}`, up, down, readiness))
+		}
+	}
+	up, down := queryOutboundTraffic(tag)
 	return C.CString(fmt.Sprintf(`{"uplink":%d,"downlink":%d}`, up, down))
 }
 

@@ -311,21 +311,33 @@ class HybridNitroXrayCore: HybridNitroXrayCoreSpec {
             }) {
                 self.manager = mgr
             }
-            if let status = self.manager?.connection.status {
-                self.emitState(status)
-            }
-            if self.statusObserver == nil {
-                self.statusObserver = NotificationCenter.default.addObserver(
-                    forName: .NEVPNStatusDidChange, object: nil, queue: .main
-                ) { [weak self] _ in
-                    guard let self = self, let status = self.manager?.connection.status else { return }
+            DispatchQueue.main.async {
+                if let status = self.manager?.connection.status {
                     self.emitState(status)
+                }
+                if self.statusObserver == nil {
+                    self.statusObserver = NotificationCenter.default.addObserver(
+                        forName: .NEVPNStatusDidChange, object: nil, queue: .main
+                    ) { [weak self] _ in
+                        guard let self = self, let status = self.manager?.connection.status else { return }
+                        self.emitState(status)
+                    }
                 }
             }
         }
     }
 
     private func emitState(_ status: NEVPNStatus) {
+        if status == .connected && preparingTunnelStart { return }
+        if status == .connected,
+           let session = manager?.connection as? NETunnelProviderSession,
+           crossloomSession === session || usesStoredCrossloom() {
+            if crossloomSession !== session {
+                observeCrossloomReadiness(session)
+            }
+            return
+        }
+        cancelCrossloomReadiness()
         let s: String
         switch status {
         case .connecting: s = "connecting"
@@ -337,12 +349,92 @@ class HybridNitroXrayCore: HybridNitroXrayCoreSpec {
         }
         nlog("emitState raw=\(status.rawValue) → \(s) manager=\(ptr(self.manager)) desc=\(self.manager?.localizedDescription ?? "-")")
         if status == .connected { refreshVersion() }
+        publishState(s)
+    }
+
+    private func publishState(_ state: String, message: String = "") {
         // NEVPNStatusDidChange can fire repeatedly for the same status — dedupe
         // so subscribers don't get a storm of identical 'connected' events.
-        if s == lastEmittedState { return }
-        lastEmittedState = s
-        publishSharedState(s)
-        self.stateCallback?(s, "")
+        if state == lastEmittedState { return }
+        lastEmittedState = state
+        publishSharedState(state)
+        self.stateCallback?(state, message)
+    }
+
+    // Managed on the main queue alongside NEVPNStatusDidChange.
+    private var crossloomSession: NETunnelProviderSession?
+    private var crossloomPoll: DispatchSourceTimer?
+    private var crossloomGeneration = 0
+    private var preparingTunnelStart = false
+    private var olcrtcGeneration = 0
+
+    private func cancelOlcrtcReadiness() {
+        olcrtcGeneration += 1
+        olcrtcPoll?.cancel()
+        olcrtcPoll = nil
+    }
+
+    private func cancelCrossloomReadiness() {
+        crossloomGeneration += 1
+        crossloomPoll?.cancel()
+        crossloomPoll = nil
+        crossloomSession = nil
+    }
+
+    private func usesStoredCrossloom() -> Bool {
+        let config = XrayKeychain.load() ?? UserDefaults(suiteName: kAppGroup)?.string(forKey: kConfigKey)
+        guard let data = config?.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else { return false }
+        return obj["crossloom"] != nil
+    }
+
+    private func observeCrossloomReadiness(_ session: NETunnelProviderSession) {
+        cancelCrossloomReadiness()
+        crossloomSession = session
+        let generation = crossloomGeneration
+        let deadline = ProcessInfo.processInfo.systemUptime + 125
+        let message = Data(#"{"cmd":"stats","tag":"crossloom"}"#.utf8)
+        publishState("connecting")
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.schedule(deadline: .now(), repeating: 1.0)
+        timer.setEventHandler { [weak self, weak session] in
+            guard let self = self, let session = session,
+                  self.crossloomGeneration == generation, session.status == .connected
+            else { return }
+            if ProcessInfo.processInfo.systemUptime >= deadline {
+                self.finishCrossloomReadiness(ready: false)
+                return
+            }
+            try? session.sendProviderMessage(message) { [weak self, weak session] data in
+                guard let data = data, data.count <= 512,
+                      let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let readiness = obj["readiness"] as? String,
+                      readiness == "ready" || readiness == "failed"
+                else { return }
+                DispatchQueue.main.async {
+                    guard let self = self, let session = session, self.crossloomPoll != nil,
+                          self.crossloomGeneration == generation, session.status == .connected
+                    else { return }
+                        self.finishCrossloomReadiness(ready: readiness == "ready")
+                }
+            }
+        }
+        crossloomPoll = timer
+        timer.resume()
+    }
+
+    private func finishCrossloomReadiness(ready: Bool) {
+        crossloomPoll?.cancel()
+        crossloomPoll = nil
+        if ready {
+            refreshVersion()
+            publishState("connected")
+        } else if manager?.isOnDemandEnabled == true {
+            publishState("blocked", message: "Crossloom could not verify traffic")
+        } else {
+            publishState("error", message: "Crossloom could not verify traffic")
+        }
     }
 
     /// Mirror the state into the App Group and nudge WidgetKit to redraw.
@@ -588,7 +680,30 @@ class HybridNitroXrayCore: HybridNitroXrayCoreSpec {
 
     func startXray(configJson: String) throws -> Promise<Void> {
         let promise = Promise<Void>()
+        DispatchQueue.main.async {
+            self.beginTunnelStart(configJson: configJson, promise: promise)
+        }
+        return promise
+    }
 
+    private func beginTunnelStart(configJson: String, promise: Promise<Void>) {
+        preparingTunnelStart = true
+        cancelCrossloomReadiness()
+        cancelOlcrtcReadiness()
+        let finish: (Error?) -> Void = { error in
+            DispatchQueue.main.async {
+                self.preparingTunnelStart = false
+                if let error = error {
+                    promise.reject(withError: error)
+                } else {
+                    if self.pendingOlcrtcConfig != nil { self.observeOlcrtcReadiness() }
+                    promise.resolve()
+                }
+                if let status = self.manager?.connection.status, status == .connected {
+                    self.emitState(status)
+                }
+            }
+        }
         // 0. If an olcrtc client config is armed (startOlcrtc was called), embed
         //    it as a top-level "olcrtc" block so the NE starts olcrtc before xray.
         //    xray's config already dials through it via dialerProxy.
@@ -607,16 +722,16 @@ class HybridNitroXrayCore: HybridNitroXrayCoreSpec {
         } else {
             let errorMsg = "No secure store: Keychain group and App Group '\(kAppGroup)' both unavailable. Check entitlements."
             print("[HybridNitroXrayCore] ERROR: \(errorMsg)")
-            promise.reject(withError: NSError(domain: "XrayCore", code: -1,
+            finish(NSError(domain: "XrayCore", code: -1,
                            userInfo: [NSLocalizedDescriptionKey: errorMsg]))
-            return promise
+            return
         }
 
         // 2. Load / create the VPN manager profile
         self.loadOrCreateManager { result in
             switch result {
             case .failure(let error):
-                promise.reject(withError: error)
+                finish(error)
 
             case .success(let mgr):
                 nlog("startXray: manager \(ptr(mgr)) desc=\(mgr.localizedDescription ?? "-") status=\(mgr.connection.status.rawValue) (was \(ptr(self.manager)))")
@@ -626,7 +741,7 @@ class HybridNitroXrayCore: HybridNitroXrayCoreSpec {
                 mgr.saveToPreferences { saveError in
                     if let saveError = saveError {
                         nlog("startXray: saveToPreferences error \(saveError)")
-                        promise.reject(withError: saveError)
+                        finish(saveError)
                         return
                     }
                     nlog("startXray: saved")
@@ -635,7 +750,7 @@ class HybridNitroXrayCore: HybridNitroXrayCoreSpec {
                     mgr.loadFromPreferences { loadError in
                         if let loadError = loadError {
                             nlog("startXray: loadFromPreferences error \(loadError)")
-                            promise.reject(withError: loadError)
+                            finish(loadError)
                             return
                         }
                         nlog("startXray: loaded, status=\(mgr.connection.status.rawValue)")
@@ -647,16 +762,10 @@ class HybridNitroXrayCore: HybridNitroXrayCoreSpec {
                                     "config": configJson as NSObject
                                 ])
                                 nlog("startXray: startVPNTunnel called")
-                                // If this connect chains through olcrtc, watch its
-                                // readiness and emit proxy-connecting/ready/failed —
-                                // 'connected' fires before olcrtc can carry traffic.
-                                if self.pendingOlcrtcConfig != nil {
-                                    self.observeOlcrtcReadiness()
-                                }
-                                promise.resolve()
+                                finish(nil)
                             } catch {
                                 nlog("startXray: startVPNTunnel error \(error)")
-                                promise.reject(withError: error)
+                                finish(error)
                             }
                         }
 
@@ -687,13 +796,15 @@ class HybridNitroXrayCore: HybridNitroXrayCoreSpec {
                 }
             }
         }
-        return promise
     }
 
     // MARK: - stopXray
 
     func stopXray() throws -> Promise<Void> {
-        olcrtcPoll?.cancel()
+        DispatchQueue.main.async {
+            self.cancelOlcrtcReadiness()
+            self.cancelCrossloomReadiness()
+        }
         let promise = Promise<Void>()
         // Explicit disconnect must WIN over the kill switch. When the kill switch
         // is on, the profile has on-demand enabled (NEOnDemandRuleConnect), so a
@@ -768,13 +879,9 @@ class HybridNitroXrayCore: HybridNitroXrayCoreSpec {
                     mgr.isOnDemandEnabled = false
                 }
                 if let proto = mgr.protocolConfiguration as? NETunnelProviderProtocol {
-                    // Same carve-out as loadOrCreateManager: includeAllNetworks
-                    // captures olcrtc's own WebRTC connection and loops it. This
-                    // used to be an unconditional `= enabled`, which silently
-                    // undid the carve-out loadOrCreateManager had just computed
-                    // one call earlier — and setKillSwitch(true) runs right after
-                    // a successful bypass and again on every app launch.
-                    proto.includeAllNetworks = enabled && !self.usingOlcrtc()
+                    // Keep the extension's WebRTC sockets on the underlying
+                    // network, as in loadOrCreateManager.
+                    proto.includeAllNetworks = enabled && !self.usingWebRTCTransport()
                     proto.excludeLocalNetworks = true
                 }
                 mgr.isEnabled = true
@@ -823,6 +930,7 @@ class HybridNitroXrayCore: HybridNitroXrayCoreSpec {
     func stopOlcrtc() throws -> Promise<Void> {
         pendingOlcrtcConfig = nil
         olcrtcPort = 0
+        DispatchQueue.main.async { self.cancelOlcrtcReadiness() }
         return Promise.resolved(withResult: ())
     }
 
@@ -845,7 +953,8 @@ class HybridNitroXrayCore: HybridNitroXrayCoreSpec {
     /// (App Group UserDefaults doesn't propagate NE→app reliably, so we query
     /// the extension directly — the same channel getStats uses.)
     private func observeOlcrtcReadiness() {
-        olcrtcPoll?.cancel()
+        cancelOlcrtcReadiness()
+        let generation = olcrtcGeneration
         let deadline = Date().addingTimeInterval(60)
         var last: String? = nil
 
@@ -858,12 +967,11 @@ class HybridNitroXrayCore: HybridNitroXrayCoreSpec {
         timer.schedule(deadline: .now() + 0.3, repeating: 1.0)
 
         let stop: () -> Void = { [weak self] in
-            self?.olcrtcPoll?.cancel()
-            self?.olcrtcPoll = nil
+            self?.cancelOlcrtcReadiness()
         }
 
         timer.setEventHandler { [weak self] in
-            guard let self = self else { return }
+            guard let self = self, self.olcrtcGeneration == generation else { return }
             if Date() > deadline { stop(); return }
             guard let session = self.manager?.connection as? NETunnelProviderSession else {
                 return // manager not ready yet — keep ticking
@@ -881,14 +989,19 @@ class HybridNitroXrayCore: HybridNitroXrayCoreSpec {
             guard let data = try? JSONSerialization.data(withJSONObject: ["cmd": "olcrtcStatus"])
             else { return }
             do {
-                try session.sendProviderMessage(data) { [weak self] resp in
-                    guard let self = self else { return }
+                try session.sendProviderMessage(data) { [weak self, weak session] resp in
                     let s = resp.flatMap { String(data: $0, encoding: .utf8) } ?? ""
-                    guard !s.isEmpty, s != last else { return }
-                    last = s
-                    DispatchQueue.main.async { self.stateCallback?("connected", "proxy-\(s)") }
-                    if s == "ready" || s == "failed" {
-                        DispatchQueue.main.async { stop() }
+                    DispatchQueue.main.async {
+                        guard let self = self, let session = session,
+                              self.olcrtcGeneration == generation,
+                              self.pendingOlcrtcConfig != nil,
+                              self.manager?.connection === session,
+                              session.status == .connected,
+                              !s.isEmpty, s != last
+                        else { return }
+                        last = s
+                        self.stateCallback?("connected", "proxy-\(s)")
+                        if s == "ready" || s == "failed" { stop() }
                     }
                 }
             } catch {
@@ -899,21 +1012,21 @@ class HybridNitroXrayCore: HybridNitroXrayCoreSpec {
         timer.resume()
     }
 
-    /// Is the next (or last) tunnel an olcrtc one?
+    /// WebRTC sockets from the extension need access to the underlying network.
     ///
     /// `pendingOlcrtcConfig` alone is not enough: it lives in memory and is nil
     /// in a fresh process, so an app relaunch (or any setKillSwitch call before
     /// startOlcrtc) would rewrite the profile as if olcrtc were not in play and
     /// switch includeAllNetworks back on. The persisted config is the durable
-    /// answer — it carries the embedded "olcrtc" block, and it is exactly what
-    /// the extension reads when it starts without options.
-    private func usingOlcrtc() -> Bool {
+    /// answer for both transport blocks when the extension starts without
+    /// options.
+    private func usingWebRTCTransport() -> Bool {
         if pendingOlcrtcConfig != nil { return true }
         let stored = XrayKeychain.load() ?? UserDefaults(suiteName: kAppGroup)?.string(forKey: kConfigKey)
         guard let data = stored?.data(using: .utf8),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
         else { return false }
-        return obj["olcrtc"] != nil
+        return obj["olcrtc"] != nil || obj["crossloom"] != nil
     }
 
     /// If an olcrtc client config is armed, inject it as the config's top-level
@@ -1000,6 +1113,7 @@ class HybridNitroXrayCore: HybridNitroXrayCoreSpec {
             let mgr = existing ?? NETunnelProviderManager()
 
             let vpnName = UserDefaults.standard.string(forKey: Self.kVpnNameKey) ?? "Xray VPN"
+            let killSwitch = UserDefaults.standard.bool(forKey: Self.kKillSwitchKey)
 
             let proto = NETunnelProviderProtocol()
             proto.providerBundleIdentifier = kTunnelBundleID
@@ -1009,11 +1123,11 @@ class HybridNitroXrayCore: HybridNitroXrayCoreSpec {
             proto.providerConfiguration = [
                 "appGroup": kAppGroup,
                 "keychainGroup": XrayKeychain.resolveAccessGroup() ?? "",
+                "crossloomKeepTunnelOnFailure": killSwitch,
             ]
 
             // Re-apply the persisted kill-switch setting on every profile write,
             // otherwise rebuilding proto here would drop includeAllNetworks.
-            let killSwitch = UserDefaults.standard.bool(forKey: Self.kKillSwitchKey)
             // olcrtc runs inside the NE and its own WebRTC connection to the
             // carrier (wbstream) MUST bypass the tunnel. includeAllNetworks would
             // capture that connection and loop it (olcrtc → tunnel → olcrtc) →
@@ -1021,7 +1135,7 @@ class HybridNitroXrayCore: HybridNitroXrayCoreSpec {
             // includeAllNetworks off whenever olcrtc is in use. On-demand still
             // applies (auto-reconnect); we only drop the fail-closed part, which
             // is unavoidable for olcrtc on iOS.
-            proto.includeAllNetworks = killSwitch && !self.usingOlcrtc()
+            proto.includeAllNetworks = killSwitch && !self.usingWebRTCTransport()
             proto.excludeLocalNetworks = true
 
             mgr.protocolConfiguration = proto

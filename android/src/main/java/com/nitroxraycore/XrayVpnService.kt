@@ -8,9 +8,13 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.net.VpnService
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.ParcelFileDescriptor
+import android.os.SystemClock
 import android.util.Log
 import androidx.core.app.ServiceCompat
+import org.json.JSONObject
 import java.util.concurrent.atomic.AtomicReference
 
 class XrayVpnService : VpnService() {
@@ -245,7 +249,8 @@ class XrayVpnService : VpnService() {
                 ?: DEFAULT_DNS_SERVERS
 
         if (!systemRequest) QuickConnectStore.suppressSystemReplay(this, false)
-        startForegroundService()
+        val crossloom = runCatching { JSONObject(configJson).has("crossloom") }.getOrDefault(false)
+        startForegroundService(crossloom)
         XrayStateBus.emit("connecting")
 
         val mySeq = ++commandSeq
@@ -260,7 +265,7 @@ class XrayVpnService : VpnService() {
                     return@synchronized
                 }
                 XrayEngine.beginDiagnosticAttempt()
-                runStart(configJson, dnsServers, mySeq, startToken, startId, fromStore)
+                runStart(configJson, dnsServers, mySeq, startToken, startId, fromStore, crossloom)
             }
         }.start()
 
@@ -279,6 +284,7 @@ class XrayVpnService : VpnService() {
         startId: Int,
         /** Старт без JS: конфиг взят из [QuickConnectStore], а не из интента. */
         fromStore: Boolean = false,
+        crossloom: Boolean = false,
     ) {
         try {
             isEngineRunning = false
@@ -350,7 +356,7 @@ class XrayVpnService : VpnService() {
             // уведомление после старта с виджета остаётся безымянным.
             if (fromStore) QuickConnectStore.restoreConnectionInfo(this)
 
-            if (fromStore && !XrayEngine.isBypassRunning()) {
+            if (fromStore && !crossloom && !XrayEngine.isBypassRunning()) {
                 val storedOlcrtc = QuickConnectStore.olcrtcConfig(this)
                 if (storedOlcrtc != null) {
                     Log.i(TAG, "Quick connect: starting bypass before the engine")
@@ -384,21 +390,64 @@ class XrayVpnService : VpnService() {
                 if (destroyed) teardown()
                 return
             }
-            // Only a payload that actually started the engine is worth storing:
-            // a widget must never be able to replay a config already known to
-            // fail. No-op unless the consumer opted in.
-            //
-            // Конфиг обхода сохраняется ВМЕСТЕ с конфигом xray: без него
-            // воспроизведение подняло бы туннель в мёртвый прокси. Быстрый старт
-            // выше поднимает обход первым, поэтому пара воспроизводима целиком.
-            QuickConnectStore.save(this, configJson, dnsServers, XrayEngine.lastBypassConfig())
-            updateNotification(NotificationConfigStore.applyConnection(this, NotificationConfigStore.text(this)))
-            XrayStateBus.emit("connected")
+            if (crossloom) {
+                // Release the engine lock and the command Promise so Disconnect
+                // can run while the carrier and traffic probe are starting.
+                observeCrossloomReadiness(configJson, dnsServers, mySeq, startToken, startId)
+            } else {
+                saveConnection(configJson, dnsServers)
+                publishConnected()
+            }
             XrayStateBus.resolveStart(startToken, true, null)
         } catch (e: Exception) {
             Log.e(TAG, "Failed to start VPN", e)
             handleStartFailure(e.message ?: "Failed to start VPN", startToken, startId)
         }
+    }
+
+    private fun saveConnection(configJson: String, dnsServers: List<String>, crossloom: Boolean = false) {
+        val bypassConfig = if (crossloom) null else XrayEngine.lastBypassConfig()
+        QuickConnectStore.save(this, configJson, dnsServers, bypassConfig)
+    }
+
+    private fun publishConnected() {
+        updateNotification(NotificationConfigStore.applyConnection(this, NotificationConfigStore.text(this)))
+        XrayStateBus.emit("connected")
+    }
+
+    private fun observeCrossloomReadiness(
+        configJson: String,
+        dnsServers: List<String>,
+        seq: Int,
+        startToken: Int,
+        startId: Int,
+    ) {
+        Thread({
+            val deadline = SystemClock.elapsedRealtime() + 125_000L
+            while (true) {
+                synchronized(engineLock) {
+                    if (seq != commandSeq || destroyed || tunnelRevoked) return@Thread
+                    val readiness = runCatching {
+                        JSONObject(XrayEngine.stats("crossloom")).optString("readiness")
+                    }.getOrNull()
+                    if (readiness == "ready") {
+                        saveConnection(configJson, dnsServers, crossloom = true)
+                        Handler(Looper.getMainLooper()).post {
+                            if (seq == commandSeq && !destroyed && !tunnelRevoked) publishConnected()
+                        }
+                        return@Thread
+                    }
+                    if (readiness == "failed" || readiness == "" || SystemClock.elapsedRealtime() >= deadline) {
+                        if (KillSwitchStore.get(this)) {
+                            XrayEngine.stopEngineBounded(ENGINE_STOP_TIMEOUT_MS)
+                        }
+                        handleStartFailure("Crossloom could not verify traffic", startToken, startId)
+                        return@Thread
+                    }
+                }
+                SystemClock.sleep(500)
+            }
+        }, "crossloom-readiness").start()
     }
 
     /**
@@ -674,8 +723,7 @@ class XrayVpnService : VpnService() {
         return android.app.PendingIntent.getService(this, 0, intent, flags)
     }
 
-    private fun buildNotification(text: String): Notification {
-        val title = NotificationConfigStore.title(this)
+    private fun buildNotification(text: String, title: String = NotificationConfigStore.title(this)): Notification {
         val disconnectLabel = NotificationConfigStore.disconnectLabel(this)
         val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             Notification.Builder(this, CHANNEL_ID)
@@ -706,7 +754,7 @@ class XrayVpnService : VpnService() {
         }
     }
 
-    private fun startForegroundService() {
+    private fun startForegroundService(crossloom: Boolean) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val channel = NotificationChannel(
                 CHANNEL_ID,
@@ -717,9 +765,8 @@ class XrayVpnService : VpnService() {
             manager.createNotificationChannel(channel)
         }
 
-        val notification = buildNotification(
-            NotificationConfigStore.applyConnection(this, NotificationConfigStore.text(this)),
-        )
+        val notification = if (crossloom) buildNotification("Checking Crossloom traffic", "VPN Connecting")
+        else buildNotification(NotificationConfigStore.applyConnection(this, NotificationConfigStore.text(this)))
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) { // Android 14
             ServiceCompat.startForeground(

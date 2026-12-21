@@ -2,6 +2,8 @@ import { NitroXrayCore, addStateListener } from './native'
 import type { StateListener } from './native'
 import { buildXrayConfig, buildOlcrtcTunnelConfig } from './config/build'
 import type { BuildConfigOptions, OlcrtcTunnelOptions } from './config/build'
+import { buildCrossloomTunnelConfig } from './config/crossloom'
+import type { CrossloomProfile } from './config/crossloom'
 import {
   parseShareLink,
   parseSubscription,
@@ -38,9 +40,8 @@ export interface SubscriptionResult {
 
 /** What the tunnel is currently connected to — see {@link XrayClient.currentConnection}. */
 export interface ConnectionInfo {
-  /** direct VLESS/…; olcrtc-chained (server dialed through olcrtc); olcrtc-only. */
-  mode: 'direct' | 'olcrtc-chained' | 'olcrtc-only'
-  /** The proxy server (absent for olcrtc-only). */
+  mode: 'direct' | 'olcrtc-chained' | 'olcrtc-only' | 'crossloom'
+  /** The subscription proxy server when this mode uses one. */
   server?: { tag: string; address: string; port: number; protocol: string }
   /** The olcrtc side-channel params (present for olcrtc-chained / olcrtc-only). */
   olcrtc?: { carrier: string; roomId: string; transport: string }
@@ -281,6 +282,32 @@ export const XrayClient = {
       try {
         await NitroXrayCore.startXray(configJson)
       } catch (e) {
+        throw toXrayError(e, 'ENGINE_START_FAILED')
+      }
+    })
+  },
+
+  /**
+   * Connect a provisioned Crossloom profile as the system tunnel.
+   * The command returns after engine start. The state stream reports
+   * `connected` after a successful HTTPS request through Crossloom.
+   */
+  async connectCrossloomOnly(
+    profile: CrossloomProfile,
+    options?: { label?: string },
+  ): Promise<void> {
+    return withLock(async () => {
+      if (NitroXrayCore.isOlcrtcRunning()) {
+        await NitroXrayCore.stopOlcrtc()
+      }
+      armedOlcrtc = null
+      ensureSessionStateHook()
+      if (!NitroXrayCore.isVpnConnected()) resetTrafficSessions()
+      persistConnectionInfo({ mode: 'crossloom', label: options?.label })
+      try {
+        await NitroXrayCore.startXray(JSON.stringify(buildCrossloomTunnelConfig(profile)))
+      } catch (e) {
+        clearConnectionInfo()
         throw toXrayError(e, 'ENGINE_START_FAILED')
       }
     })

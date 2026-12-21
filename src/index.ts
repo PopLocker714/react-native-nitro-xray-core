@@ -35,6 +35,8 @@ export type { UrlTestOptions, UrlTestResult } from './urltest/urltest'
 
 // Config building
 export { buildXrayConfig, buildOlcrtcTunnelConfig } from './config/build'
+export { buildCrossloomTunnelConfig } from './config/crossloom'
+export type { CrossloomProfile } from './config/crossloom'
 export type {
   BuildConfigOptions,
   OlcrtcChainOptions,
